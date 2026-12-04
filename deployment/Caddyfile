@@ -1,0 +1,50 @@
+{
+	admin off
+	persist_config off
+	auto_https off
+}
+
+(ollama_backend) {
+	reverse_proxy http://127.0.0.1:11436 {
+		header_up Host {upstream_hostport}
+		header_up -Authorization
+	}
+}
+
+http://:11435 {
+	bind 127.0.0.1
+	@web path /_stillroom/api/*
+	@unauthorized not header Authorization "Bearer {$VOXSTRIDE_OLLAMA_TOKEN}"
+	@discovery {
+		method GET
+		path /api/tags /api/version /v1/models
+	}
+	@inference {
+		method POST
+		path /api/chat /api/generate /v1/chat/completions
+	}
+
+	route {
+		header Cache-Control "no-store"
+		handle @web {
+			@untrusted not header X-Stillroom-Bridge "{$STILLROOM_BRIDGE_TOKEN}"
+			respond @untrusted "Forbidden" 403
+			uri strip_prefix /_stillroom
+			reverse_proxy http://127.0.0.1:4318 {
+				header_up Host {upstream_hostport}
+				header_up X-Stillroom-Remote 1
+				header_up -Origin
+			}
+		}
+		respond @unauthorized "Unauthorized" 401
+		handle @discovery {
+			import ollama_backend
+		}
+		handle @inference {
+			import ollama_backend
+		}
+		handle {
+			respond "Not found" 404
+		}
+	}
+}

@@ -26,6 +26,8 @@ export function createStore(path) {
   const memories = () => db.prepare('SELECT * FROM memories ORDER BY rowid DESC').all()
   const memoryEnabled = () => db.prepare("SELECT value FROM settings WHERE key = 'memoryEnabled'").get()?.value !== 'false'
   const setMemoryEnabled = enabled => db.prepare("INSERT OR REPLACE INTO settings VALUES ('memoryEnabled', ?)").run(String(enabled))
+  const theme = () => db.prepare("SELECT value FROM settings WHERE key = 'theme'").get()?.value === 'dark' ? 'dark' : 'light'
+  const setTheme = value => db.prepare("INSERT OR REPLACE INTO settings VALUES ('theme', ?)").run(value)
   const memoryById = id => db.prepare('SELECT * FROM memories WHERE id = ?').get(id)
   const memoryByContent = content => db.prepare('SELECT * FROM memories WHERE content = ?').get(content)
   const touch = (id, now) => db.prepare('UPDATE chats SET updatedAt = ? WHERE id = ?').run(now, id)
@@ -70,7 +72,7 @@ export function createStore(path) {
   }
 
   return {
-    chat, chats, messages, memories, memoryById, memoryEnabled, setMemoryEnabled,
+    chat, chats, messages, memories, memoryById, memoryEnabled, setMemoryEnabled, theme, setTheme,
     startTurn, addMessage, addMemory, editMemory,
     renameChat: (id, title) => db.prepare('UPDATE chats SET title = ? WHERE id = ?').run(title, id),
     deleteChat: id => db.prepare('DELETE FROM chats WHERE id = ?').run(id),

@@ -40,27 +40,43 @@ test('a saved detail appears in new chats and stops appearing when memory is off
   }
 
   const base = await start()
-  const send = async (url, text, chatId) => {
+  const authorize = async (url, signUp) => {
+    const access = await fetch(url + '/api/access', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: 'test-token' })
+    })
+    assert.equal(access.status, 200)
+    const account = await fetch(url + '/api/auth/' + (signUp ? 'signup' : 'login'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: access.headers.get('set-cookie').split(';')[0] },
+      body: JSON.stringify({ username: 'gardener', password: 'garden test password' })
+    })
+    assert.equal(account.status, signUp ? 201 : 200)
+    return account.headers.get('set-cookie').split(';')[0]
+  }
+  const send = async (url, cookie, text, chatId) => {
     const response = await fetch(`${url}/api/chat`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
       body: JSON.stringify({ text, chatId })
     })
     assert.equal(response.status, 200)
     return Array.fromAsync(readNdjson(response.body))
   }
 
-  const first = await send(base, 'Remember that my garden is called Violet Observatory.')
+  const cookie = await authorize(base, true)
+  const first = await send(base, cookie, 'Remember that my garden is called Violet Observatory.')
   assert.equal(first.filter(event => event.type === 'delta').map(event => event.text).join(''), 'Local reply')
   assert.equal(first.at(-1).type, 'finish')
   assert.equal(first.at(-1).assistant.content, 'Local reply')
 
   const reopened = await start()
-  const oldChat = await fetch(`${reopened}/api/chats/${first[0].chat.id}`).then(res => res.json())
+  const secondDevice = await authorize(reopened, false)
+  const oldChat = await fetch(`${reopened}/api/chats/${first[0].chat.id}`, { headers: { Cookie: secondDevice } }).then(res => res.json())
   assert.deepEqual(oldChat.messages.map(message => message.role), ['user', 'assistant'])
   assert.equal(oldChat.messages[1].content, 'Local reply')
 
-  const second = await send(reopened, 'What is my garden called?')
+  const second = await send(reopened, secondDevice, 'What is my garden called?')
   assert.notEqual(first[0].chat.id, second[0].chat.id)
   assert.match(prompts[1].messages[0].content, /Violet Observatory/)
   assert.equal(prompts[1].options.num_ctx, 262144)
@@ -68,13 +84,13 @@ test('a saved detail appears in new chats and stops appearing when memory is off
 
   const toggle = await fetch(`${reopened}/api/settings`, {
     method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', Cookie: secondDevice },
     body: JSON.stringify({ memoryEnabled: false })
   })
   assert.equal(toggle.status, 200)
-  await send(reopened, 'Remember that my favorite instrument is a viola.')
+  await send(reopened, secondDevice, 'Remember that my favorite instrument is a viola.')
   assert.doesNotMatch(prompts[2].messages[0].content, /Violet Observatory/)
-  const state = await fetch(`${reopened}/api/state`).then(res => res.json())
+  const state = await fetch(`${reopened}/api/state`, { headers: { Cookie: secondDevice } }).then(res => res.json())
   assert.equal(state.memoryEnabled, false)
   assert.equal(state.memories.length, 1)
 })

@@ -5,6 +5,7 @@ dist/
 .env
 .env.*
 access-token.txt
+bridge-token.txt
 launch-config.json
 ngrok.yml
 data/

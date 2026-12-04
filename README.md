@@ -2,7 +2,7 @@
 
 # Stillroom
 
-Stillroom is a Vue chat workspace for a local Ollama model. It streams replies, saves conversations on disk, and has a memory panel for details you want to carry across chats. On Windows it can also transcribe English dictation locally and open in a standalone Chrome or Edge window.
+Stillroom is a Vue chat workspace for a local Ollama model. It streams replies and gives each account private chats, saved memories, and a theme that follows it between devices. On Windows it can also transcribe English dictation locally and open in a standalone Chrome or Edge window.
 
 ## Quick start
 
@@ -17,7 +17,9 @@ pnpm start
 
 Open [Stillroom on this PC](http://127.0.0.1:4318/).
 
-Create a conversation with **New chat**. To carry a detail into future conversations, type “Remember that …” or select **Add a memory**. The memory switch pauses recall and saving through chat. You can still manage the saved items in the panel.
+Enter the access token, then create or sign in to an account. The first standalone run saves the token to the local data folder in a file named access-token.txt and prints the file path. If you use a configured token gateway, use that gateway’s access token.
+
+Create a conversation with **New chat**. To carry a detail into future conversations, type “Remember that …” or select **Add a memory**. The composer's memory control and the switch in the memory panel both pause recall and saving through chat. You can still manage the saved items in the panel. Open **Settings** to change your display name or choose a light or dark theme.
 
 On Windows, the microphone button fills a draft using the installed US English Windows Speech Recognition engine. Select it again to transcribe, then review and send the draft.
 
@@ -46,6 +48,8 @@ For the optional HTTPS relay, the configured gateway directory must contain `Cad
 
 The app and its model connection use loopback. Set `STILLROOM_MODEL`, `STILLROOM_OLLAMA_URL`, or `STILLROOM_CONTEXT` to override the defaults when starting from a terminal. A protected local gateway can be used by setting `STILLROOM_TOKEN_FILE` to the path of its bearer-token file.
 
-Chats, memories, and settings are stored in a local SQLite file in the Stillroom data folder. On Windows its default path is `%LOCALAPPDATA%\Stillroom\chats.sqlite`. Use `STILLROOM_DATA_DIR` to choose a different folder.
+The Stillroom data folder contains its SQLite account database and separate SQLite storage for each user's chats, memories, and settings. On Windows the default is `%LOCALAPPDATA%\Stillroom`. Use `STILLROOM_DATA_DIR` to choose a different folder. When upgrading an existing installation, a local signup can import the legacy history once.
 
-`pnpm test` checks chat streaming, memory persistence, local request handling, and launch order.
+See the [HTTPS deployment guide](deployment/README.md) for Vercel, ngrok, DNS, access-token handling, and verification steps.
+
+`pnpm test` checks chat streaming, account and memory isolation, token and session enforcement, the deployment bridge, and launch order.

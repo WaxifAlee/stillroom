@@ -1,0 +1,33 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": "vite",
+  "buildCommand": "pnpm build",
+  "outputDirectory": "dist",
+  "functions": {
+    "api/bridge.js": { "supportsCancellation": true }
+  },
+  "routes": [
+    {
+      "src": "^/.*$",
+      "headers": {
+        "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-src 'none'; frame-ancestors 'none'; form-action 'self'",
+        "X-Content-Type-Options": "nosniff",
+        "X-Frame-Options": "DENY"
+      },
+      "continue": true
+    },
+    {
+      "src": "^/api(?:/.*)?$",
+      "headers": { "Cache-Control": "no-store" },
+      "continue": true
+    },
+    { "src": "^/api/bridge(?:\\.js)?/?$", "status": 404 },
+    {
+      "src": "^/api(?:/.*)?$",
+      "has": [{ "type": "query", "key": "__stillroom_route" }],
+      "status": 404
+    },
+    { "src": "^/api(?:/([A-Za-z0-9/-]*))?$", "dest": "/api/bridge?__stillroom_route=$1" },
+    { "src": "^/api(?:/.*)?$", "status": 404 }
+  ]
+}

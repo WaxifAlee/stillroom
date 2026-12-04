@@ -134,6 +134,10 @@ async function launch() {
   const { ollamaExe, ollamaModels, ollamaPort, model, context, gatewayDirectory, gatewayPort, httpsEndpoint } = await loadSetup()
   const tokenPath = gatewayDirectory ? join(gatewayDirectory, 'access-token.txt') : ''
   const token = tokenPath ? (await readFile(tokenPath, 'utf8')).trim() : ''
+  const bridge = await readFile(join(data, 'bridge-token.txt'), 'utf8').then(
+    value => value.trim(),
+    error => { if (error.code !== 'ENOENT') throw error; return '' }
+  )
   if (tokenPath && !/^[a-f0-9]{64}$/.test(token)) throw new Error('The local gateway access token is missing or invalid.')
   const auth = token ? { Authorization: 'Bearer ' + token } : {}
   const publicHeaders = { 'ngrok-skip-browser-warning': '1' }
@@ -160,13 +164,13 @@ async function launch() {
         'run', '--config', 'Caddyfile', '--adapter', 'caddyfile'
       ], {
         cwd: gatewayDirectory, name: 'gateway',
-        env: { ...process.env, VOXSTRIDE_OLLAMA_TOKEN: token }
+        env: { ...process.env, VOXSTRIDE_OLLAMA_TOKEN: token, STILLROOM_BRIDGE_TOKEN: bridge }
       })
     })] : []),
     localService({
       label: 'Stillroom', port: workspacePort,
       probe: async () => {
-        const health = await json(loopback(workspacePort) + '/api/health', {}, 5500)
+        const health = await json(loopback(workspacePort) + '/readyz', {}, 5500)
         return health?.connected && health.model === model && health.context === context
       },
       start: () => startDetached(process.execPath, ['server/main.mjs'], {

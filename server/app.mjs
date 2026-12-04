@@ -1,6 +1,9 @@
 import { createServer } from 'node:http'
+import { existsSync, mkdirSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
-import { extname, resolve, sep } from 'node:path'
+import { dirname, extname, join, resolve, sep } from 'node:path'
+import { createAccounts } from './accounts.mjs'
+import { accountLifetime, clientAddress, createThrottle, digest, grantLifetime, secretMatches, sessionCookie, sessionValue } from './http-auth.mjs'
 import { createStore } from './store.mjs'
 import { readNdjson } from '../shared/ndjson.mjs'
 
@@ -56,19 +59,55 @@ async function jsonInput(req) {
   return data
 }
 
-export function createApp({ databasePath, token, upstream = 'http://127.0.0.1:11434',
+export function createApp({ databasePath, token, bridgeToken, remoteUpstream, upstream = 'http://127.0.0.1:11434',
   model = 'qwen3.5:9b-q4_K_M', context = 262144, staticRoot, transcribe }) {
-  const store = createStore(databasePath)
+  const inMemory = databasePath === ':memory:'
+  const accountDirectory = inMemory ? null : dirname(databasePath)
+  const accounts = createAccounts(inMemory ? ':memory:' : join(accountDirectory, 'accounts.sqlite'))
+  const testWorkspaces = new Map()
+  const consume = createThrottle()
   const active = new Set()
   const assets = staticRoot && resolve(staticRoot)
 
-  async function callModel(path, options = {}) {
-    const secret = token && await token()
-    return fetch(upstream + path, {
+  async function readToken(provider) {
+    try { return (await provider?.())?.trim() || null } catch { return null }
+  }
+
+  async function callModel(path, { remote, secret }, options = {}) {
+    if (remote && !remoteUpstream) throw new Error('The public model endpoint is unavailable.')
+    return fetch((remote ? remoteUpstream : upstream) + path, {
       ...options,
       redirect: 'error',
-      headers: { ...options.headers, ...(secret ? { Authorization: `Bearer ${secret}` } : {}) }
+      headers: {
+        ...options.headers,
+        ...(secret ? { Authorization: `Bearer ${secret}` } : {}),
+        ...(remote ? { 'ngrok-skip-browser-warning': '1' } : {})
+      }
     })
+  }
+
+  function canImportLegacy(remote) {
+    if (remote || inMemory || accounts.legacyOwner() || !existsSync(databasePath)) return false
+    const legacy = createStore(databasePath)
+    try { return legacy.chats().length > 0 || legacy.memories().length > 0 }
+    finally { legacy.close() }
+  }
+
+  function openWorkspace(userId) {
+    if (inMemory) {
+      if (!testWorkspaces.has(userId)) testWorkspaces.set(userId, createStore(':memory:'))
+      return testWorkspaces.get(userId)
+    }
+    if (accounts.legacyOwner() === userId) return createStore(databasePath)
+    const directory = join(accountDirectory, 'profiles')
+    mkdirSync(directory, { recursive: true })
+    return createStore(join(directory, userId + '.sqlite'))
+  }
+
+  function rotateSession(res, { current, tokenDigest, remote }, userId, lifetime) {
+    accounts.deleteSession(current)
+    const raw = accounts.createSession({ userId, tokenDigest, ttlMs: lifetime })
+    res.setHeader('Set-Cookie', sessionCookie(raw, lifetime, remote))
   }
 
   async function serveAsset(path, res) {
@@ -86,7 +125,7 @@ export function createApp({ databasePath, token, upstream = 'http://127.0.0.1:11
     res.end(content)
   }
 
-  async function streamChat(req, res) {
+  async function streamChat(req, res, store, auth) {
     const data = await jsonInput(req)
     const message = textInput(data.text, 1_000_000, 'a message')
     const id = data.chatId ?? null
@@ -117,7 +156,7 @@ export function createApp({ databasePath, token, upstream = 'http://127.0.0.1:11
       ]
       res.writeHead(200, { 'Content-Type': 'application/x-ndjson; charset=utf-8', 'X-Accel-Buffering': 'no' })
       emit({ type: 'start', ...turn, remembered })
-      const response = await callModel('/api/chat', {
+      const response = await callModel('/api/chat', auth, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: abort.signal,
@@ -152,27 +191,99 @@ export function createApp({ databasePath, token, upstream = 'http://127.0.0.1:11
     }
   }
 
+  async function health(auth) {
+    let connected = false
+    try {
+      const response = await callModel('/api/tags', auth, { signal: AbortSignal.timeout(4000) })
+      if (response.ok) connected = (await response.json()).models.some(item => item.name === model)
+    } catch { /* History is available when the model is offline. */ }
+    return { connected, model, context, dictation: Boolean(transcribe) }
+  }
+
+  async function accountRoute(req, res, path, auth) {
+    const { method } = req
+    const { current, profile, session, secret, remote } = auth
+    if (path === '/api/session' && method === 'GET') {
+      return json(res, 200, {
+        phase: profile ? 'ready' : session ? 'account' : 'token',
+        ...(profile ? { profile } : {}),
+        legacyAvailable: session && !profile ? canImportLegacy(remote) : false
+      })
+    }
+    if (path === '/api/access' && method === 'POST') {
+      const { token: supplied } = await jsonInput(req)
+      if (!secret) throw new RequestError(503, 'The Stillroom owner must configure an access token on the host.')
+      if (!secretMatches(supplied, secret)) {
+        if (!consume('token:' + clientAddress(req, remote), 15)) throw new RequestError(429, 'Too many attempts. Try again later.')
+        throw new RequestError(401, 'That access token is incorrect.')
+      }
+      rotateSession(res, auth, null, grantLifetime)
+      return json(res, 200, { phase: 'account', legacyAvailable: canImportLegacy(remote) })
+    }
+    if (path === '/api/auth/logout' && method === 'POST') {
+      accounts.deleteSession(current)
+      res.setHeader('Set-Cookie', sessionCookie('', 0, remote))
+      return json(res, 200, { phase: 'token' })
+    }
+    if (['/api/auth/signup', '/api/auth/login'].includes(path) && method === 'POST') {
+      if (!session) throw new RequestError(401, 'Enter the access token first.')
+      const address = clientAddress(req, remote)
+      const { username, password, displayName, importLegacy } = await jsonInput(req)
+      if (!consume('account:' + address, 25)) throw new RequestError(429, 'Too many attempts. Try again later.')
+      const signup = path === '/api/auth/signup'
+      if (signup && importLegacy === true && !canImportLegacy(remote)) {
+        throw new RequestError(403, 'Desktop history can only be imported once from Stillroom on the host PC.')
+      }
+      const user = signup
+        ? await accounts.createUser({ username, password, displayName: displayName || username, importLegacy: importLegacy === true })
+        : await accounts.authenticate({ username, password })
+      if (!user) throw new RequestError(401, 'The username or password is incorrect.')
+      rotateSession(res, auth, user.id, accountLifetime)
+      return json(res, signup ? 201 : 200, { phase: 'ready', profile: user })
+    }
+    if (!profile) throw new RequestError(401, session ? 'Sign in to use Stillroom.' : 'Enter the access token first.')
+    if (path === '/api/profile' && method === 'PATCH') {
+      const { displayName } = await jsonInput(req)
+      return json(res, 200, accounts.updateProfile(profile.id, { displayName }))
+    }
+    if (path === '/api/health' && method === 'GET') return json(res, 200, await health(auth))
+    const store = openWorkspace(profile.id)
+    try { return await workspaceRoute(req, res, path, store, auth) }
+    finally { if (!inMemory) store.close() }
+  }
+
   async function route(req, res) {
     const { method, headers } = req
     const port = server.address()?.port
     const hosts = [`127.0.0.1:${port}`, `localhost:${port}`]
     const sameOrigin = !headers.origin || hosts.some(host => headers.origin === `http://${host}`)
-    if (!hosts.includes(headers.host) || !sameOrigin || headers['sec-fetch-site'] === 'cross-site') {
+    const remote = headers['x-stillroom-remote'] === '1'
+    if (!hosts.includes(headers.host) || (!remote && (!sameOrigin || headers['sec-fetch-site'] === 'cross-site'))) {
       throw new RequestError(403, 'Open Stillroom from its local address.')
     }
+    if (remote && !secretMatches(headers['x-stillroom-bridge'], await readToken(bridgeToken))) {
+      throw new RequestError(403, 'This request did not come from the Stillroom gateway.')
+    }
     const path = new URL(req.url, 'http://localhost').pathname
+    if (!path.startsWith('/api/')) {
+      if (remote || method !== 'GET') throw new RequestError(404, 'Route not found.')
+      if (path === '/readyz') return json(res, 200, await health({ remote: false, secret: await readToken(token) }))
+      return serveAsset(path, res)
+    }
+    const secret = await readToken(token)
+    const current = sessionValue(headers.cookie)
+    const tokenDigest = secret && digest(secret)
+    const session = tokenDigest && accounts.getSession(current, tokenDigest)
+    const profile = session?.userId ? accounts.getUser(session.userId) : null
+    return accountRoute(req, res, path, { current, tokenDigest, session, profile, secret, remote })
+  }
+
+  async function workspaceRoute(req, res, path, store, auth) {
+    const { method, headers } = req
     if (path === '/api/state' && method === 'GET') {
-      return json(res, 200, { chats: store.chats(), memories: store.memories(), memoryEnabled: store.memoryEnabled() })
+      return json(res, 200, { chats: store.chats(), memories: store.memories(), memoryEnabled: store.memoryEnabled(), theme: store.theme() })
     }
-    if (path === '/api/health' && method === 'GET') {
-      let connected = false
-      try {
-        const response = await callModel('/api/tags', { signal: AbortSignal.timeout(4000) })
-        if (response.ok) connected = (await response.json()).models.some(item => item.name === model)
-      } catch { /* An offline model does not prevent access to saved chats. */ }
-      return json(res, 200, { connected, model, context, dictation: Boolean(transcribe) })
-    }
-    if (path === '/api/chat' && method === 'POST') return streamChat(req, res)
+    if (path === '/api/chat' && method === 'POST') return streamChat(req, res, store, auth)
     if (path === '/api/transcribe' && method === 'POST' && transcribe) {
       if (headers['content-type'] !== 'audio/wav') throw new RequestError(415, 'Send a WAV recording.')
       const wave = await readBody(req, 45 * 32000 + 44)
@@ -190,10 +301,12 @@ export function createApp({ databasePath, token, upstream = 'http://127.0.0.1:11
       }
     }
     if (path === '/api/settings' && method === 'PATCH') {
-      const { memoryEnabled } = await jsonInput(req)
-      if (typeof memoryEnabled !== 'boolean') throw new RequestError(400, 'Choose whether to use memory.')
-      store.setMemoryEnabled(memoryEnabled)
-      return json(res, 200, { memoryEnabled })
+      const { memoryEnabled, theme } = await jsonInput(req)
+      if (memoryEnabled !== undefined && typeof memoryEnabled !== 'boolean') throw new RequestError(400, 'Choose whether to use memory.')
+      if (theme !== undefined && !['light', 'dark'].includes(theme)) throw new RequestError(400, 'Choose a light or dark theme.')
+      if (memoryEnabled !== undefined) store.setMemoryEnabled(memoryEnabled)
+      if (theme !== undefined) store.setTheme(theme)
+      return json(res, 200, { memoryEnabled: store.memoryEnabled(), theme: store.theme() })
     }
     if (path === '/api/memories' && method === 'POST') {
       const { content } = await jsonInput(req)
@@ -227,7 +340,6 @@ export function createApp({ databasePath, token, upstream = 'http://127.0.0.1:11
       store.renameChat(id, textInput(title, 100, 'a title'))
       return json(res, 200, store.chat(id))
     }
-    if (method === 'GET') return serveAsset(path, res)
     throw new RequestError(404, 'Route not found.')
   }
 
@@ -242,6 +354,9 @@ export function createApp({ databasePath, token, upstream = 'http://127.0.0.1:11
       json(res, error.status || 500, { error: error.status ? error.message : 'Something went wrong in Stillroom.' })
     })
   })
-  server.on('close', store.close)
+  server.on('close', () => {
+    accounts.close()
+    for (const store of testWorkspaces.values()) store.close()
+  })
   return server
 }

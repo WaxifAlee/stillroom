@@ -9,6 +9,9 @@ export async function api(path, options = {}) {
   })
   if (!res.ok) {
     const problem = await res.json().catch(() => ({}))
+    if (res.status === 401 && path !== '/api/access' && !path.startsWith('/api/auth/')) {
+      window.dispatchEvent(new Event('stillroom:locked'))
+    }
     throw new Error(problem.error || 'Stillroom could not complete the request.')
   }
   return res

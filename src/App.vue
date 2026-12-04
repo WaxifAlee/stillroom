@@ -2,11 +2,13 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import {
   ArrowDown, ArrowUp, Brain, Ellipsis, HardDrive, LoaderCircle, Menu, MessageSquare,
-  Mic, PanelRight, Pencil, Plus, Search, Square, Trash2, X
+  Mic, PanelRight, Pencil, Plus, Search, Settings, Square, Trash2, X
 } from '@lucide/vue'
 import { readNdjson } from '../shared/ndjson.mjs'
 import { api } from './api.js'
 import { beginRecording } from './dictation.js'
+import AccessGate from './AccessGate.vue'
+import AccountSettings from './AccountSettings.vue'
 import ChatMessage from './ChatMessage.vue'
 import MemoryPanel from './MemoryPanel.vue'
 import Welcome from './Welcome.vue'
@@ -37,12 +39,30 @@ const searchBox = ref(null)
 const chatFeed = ref(null)
 const pinned = ref(true)
 const voice = ref('idle')
+const phase = ref('loading')
+const profile = ref(null)
+const legacyAvailable = ref(false)
+const authBusy = ref(false)
+const authError = ref('')
+const settingsDialog = ref(null)
+const settingsBusy = ref(false)
+const settingsError = ref('')
+const theme = ref('light')
 const microphoneAvailable = Boolean(navigator.mediaDevices?.getUserMedia && window.AudioWorkletNode)
 let controller
 let loadId = 0
 let timer
 let recording
 let voiceTimer
+let workspaceVersion = 0
+
+function applyTheme(value) {
+  theme.value = value === 'dark' ? 'dark' : 'light'
+  document.documentElement.dataset.theme = theme.value
+  try { localStorage.setItem('stillroom:theme', theme.value) } catch { /* The profile also stores the theme. */ }
+}
+
+try { applyTheme(localStorage.getItem('stillroom:theme')) } catch { applyTheme('light') }
 
 const activeChat = computed(() => chats.value.find(chat => chat.id === selected.value))
 const modelLabel = computed(() => !health.value.model || health.value.model === 'qwen3.5:9b-q4_K_M' ? 'Qwen 3.5' : health.value.model.split(':')[0])
@@ -58,6 +78,7 @@ const groups = computed(() => [
 ].filter(group => group.chats.length))
 
 async function checkModel() {
+  if (phase.value !== 'ready') return
   try {
     health.value = await (await api('/api/health')).json()
   } catch {
@@ -66,9 +87,11 @@ async function checkModel() {
 }
 
 function rememberSelection(id) {
+  if (!profile.value) return
   try {
-    if (id) localStorage.setItem('stillroom:last-chat', id)
-    else localStorage.removeItem('stillroom:last-chat')
+    const key = 'stillroom:last-chat:' + profile.value.id
+    if (id) localStorage.setItem(key, id)
+    else localStorage.removeItem(key)
   } catch { /* History is on disk even when browser storage is unavailable. */ }
 }
 
@@ -137,6 +160,7 @@ function updateChat(chat, first = true) {
 async function send() {
   const text = draft.value.trim()
   if (!text || busy.value || loading.value || voice.value !== 'idle') return
+  const owner = workspaceVersion
   const signalController = new AbortController()
   controller = signalController
   const before = messages.value.slice()
@@ -156,6 +180,7 @@ async function send() {
       method: 'POST', data: { chatId: selected.value, text }, signal: signalController.signal
     })
     for await (const event of readNdjson(response.body)) {
+      if (owner !== workspaceVersion) return
       if (event.type === 'start') {
         started = true
         selected.value = event.chat.id
@@ -180,6 +205,7 @@ async function send() {
     }
     if (!finished) throw new Error('The connection closed before the reply finished.')
   } catch (err) {
+    if (owner !== workspaceVersion) return
     if (!started) {
       messages.value = before
       draft.value = text
@@ -189,9 +215,11 @@ async function send() {
     if (signalController.signal.aborted) announcement.value = 'Reply stopped.'
     else error.value = err.message
   } finally {
-    busy.value = false
-    controller = null
-    if (pinned.value) nextTick(() => scrollEnd())
+    if (owner === workspaceVersion) {
+      busy.value = false
+      controller = null
+      if (pinned.value) nextTick(() => scrollEnd())
+    }
   }
 }
 
@@ -203,15 +231,22 @@ function onComposerKey(event) {
 }
 
 async function toggleDictation() {
+  const owner = workspaceVersion
   if (voice.value === 'idle') {
     voice.value = 'connecting'
     error.value = ''
     try {
-      recording = await beginRecording()
+      const captured = await beginRecording()
+      if (owner !== workspaceVersion) {
+        await captured.cancel()
+        return
+      }
+      recording = captured
       voice.value = 'listening'
       announcement.value = 'Recording. Press the microphone button again to finish.'
       voiceTimer = setTimeout(toggleDictation, 44000)
     } catch {
+      if (owner !== workspaceVersion) return
       voice.value = 'idle'
       error.value = 'Couldn’t start the microphone. Check microphone permission in your browser.'
     }
@@ -227,28 +262,35 @@ async function toggleDictation() {
       method: 'POST', headers: { 'Content-Type': 'audio/wav' }, body: wave
     })
     const { text } = await response.json()
+    if (owner !== workspaceVersion) return
     if (!text) throw new Error('No speech was recognized. Try speaking clearly in English.')
     draft.value = [draft.value.trimEnd(), text].filter(Boolean).join(' ')
     announcement.value = 'Dictation added to your draft.'
     nextTick(() => promptBox.value?.focus())
   } catch (err) {
-    error.value = err.message
+    if (owner === workspaceVersion) error.value = err.message
   } finally {
-    recording = null
-    voice.value = 'idle'
+    if (owner === workspaceVersion) {
+      recording = null
+      voice.value = 'idle'
+    }
   }
 }
 
 async function toggleMemory() {
+  if (memoryUpdating.value) return
+  const owner = workspaceVersion
   memoryUpdating.value = true
   try {
     const res = await api('/api/settings', { method: 'PATCH', data: { memoryEnabled: !memoryEnabled.value } })
-    memoryEnabled.value = (await res.json()).memoryEnabled
+    const saved = await res.json()
+    if (owner !== workspaceVersion) return
+    memoryEnabled.value = saved.memoryEnabled
     announcement.value = memoryEnabled.value ? 'Memory enabled.' : 'Memory paused.'
   } catch (err) {
-    error.value = err.message
+    if (owner === workspaceVersion) error.value = err.message
   } finally {
-    memoryUpdating.value = false
+    if (owner === workspaceVersion) memoryUpdating.value = false
   }
 }
 
@@ -269,39 +311,45 @@ async function saveDialog(remove = false) {
   const action = dialogAction.value
   const content = dialogText.value.trim()
   if (!action || dialogBusy.value) return
+  const owner = workspaceVersion
   dialogError.value = ''
   dialogBusy.value = true
   try {
     if (action.kind === 'delete-chat') {
       await api(`/api/chats/${action.item.id}`, { method: 'DELETE' })
+      if (owner !== workspaceVersion) return
       chats.value = chats.value.filter(chat => chat.id !== action.item.id)
       if (selected.value === action.item.id) newChat()
       announcement.value = 'Conversation deleted.'
     } else if (action.kind === 'rename-chat') {
       const response = await api(`/api/chats/${action.item.id}`, { method: 'PATCH', data: { title: content } })
-      updateChat(await response.json(), false)
+      const chat = await response.json()
+      if (owner !== workspaceVersion) return
+      updateChat(chat, false)
       announcement.value = 'Conversation renamed.'
     } else if (remove) {
       await api(`/api/memories/${action.item.id}`, { method: 'DELETE' })
+      if (owner !== workspaceVersion) return
       memories.value = memories.value.filter(item => item.id !== action.item.id)
       announcement.value = 'Memory deleted.'
     } else {
       const path = action.item ? `/api/memories/${action.item.id}` : '/api/memories'
       const response = await api(path, { method: action.item ? 'PATCH' : 'POST', data: { content } })
       const item = await response.json()
+      if (owner !== workspaceVersion) return
       memories.value = [item, ...memories.value.filter(old => old.id !== item.id)]
       announcement.value = 'Memory saved.'
     }
     dialog.value.close()
   } catch (err) {
-    dialogError.value = err.message
+    if (owner === workspaceVersion) dialogError.value = err.message
   } finally {
-    dialogBusy.value = false
+    if (owner === workspaceVersion) dialogBusy.value = false
   }
 }
 
 function handleShortcuts(event) {
-  if (dialog.value?.open) return
+  if (phase.value !== 'ready' || dialog.value?.open || settingsDialog.value?.open) return
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
     event.preventDefault()
     sidebarOpen.value = true
@@ -315,21 +363,123 @@ function handleShortcuts(event) {
   }
 }
 
-onMounted(async () => {
-  window.addEventListener('keydown', handleShortcuts)
-  timer = setInterval(checkModel, 30000)
+async function loadWorkspace() {
+  const user = profile.value.id
   checkModel()
   try {
     const state = await (await api('/api/state')).json()
+    if (profile.value?.id !== user) return
     chats.value = state.chats
     memories.value = state.memories
     memoryEnabled.value = state.memoryEnabled
+    applyTheme(state.theme)
     let last
-    try { last = localStorage.getItem('stillroom:last-chat') } catch { /* Optional selection. */ }
+    try { last = localStorage.getItem('stillroom:last-chat:' + user) } catch { /* Optional selection. */ }
     if (last && chats.value.some(chat => chat.id === last)) await chooseChat(last)
   } catch (err) {
     error.value = err.message
   }
+}
+
+function lockWorkspace() {
+  if (phase.value !== 'ready') return
+  workspaceVersion++
+  settingsDialog.value?.close()
+  dialog.value?.close()
+  controller?.abort()
+  controller = null
+  busy.value = false
+  memoryUpdating.value = false
+  dialogBusy.value = false
+  settingsBusy.value = false
+  clearTimeout(voiceTimer)
+  recording?.cancel()
+  recording = null
+  voice.value = 'idle'
+  profile.value = null
+  loadId++
+  loading.value = false
+  selected.value = null
+  chats.value = []
+  messages.value = []
+  memories.value = []
+  draft.value = ''
+  query.value = ''
+  error.value = ''
+  menu.value = null
+  announcement.value = ''
+  phase.value = 'token'
+}
+
+async function updateSession(path = '/api/session', data) {
+  if (authBusy.value) return
+  authBusy.value = true
+  authError.value = ''
+  try {
+    const status = await (await api(path, data === undefined ? {} : { method: 'POST', data })).json()
+    if (status.phase !== 'ready') lockWorkspace()
+    phase.value = status.phase
+    legacyAvailable.value = Boolean(status.legacyAvailable)
+    profile.value = status.profile || null
+    if (phase.value === 'ready') await loadWorkspace()
+  } catch (err) {
+    authError.value = err.message
+    if (phase.value === 'loading') phase.value = 'token'
+    if (path.endsWith('/logout')) settingsError.value = err.message
+  } finally {
+    authBusy.value = false
+  }
+}
+
+function sessionExpired() {
+  if (phase.value !== 'ready') return
+  lockWorkspace()
+  updateSession()
+}
+
+function openSettings() {
+  settingsError.value = ''
+  settingsDialog.value.showModal()
+}
+
+async function chooseTheme(value) {
+  if (settingsBusy.value || theme.value === value) return
+  const owner = workspaceVersion
+  const prior = theme.value
+  applyTheme(value)
+  settingsBusy.value = true
+  settingsError.value = ''
+  try {
+    const saved = await (await api('/api/settings', { method: 'PATCH', data: { theme: value } })).json()
+    if (owner === workspaceVersion) applyTheme(saved.theme)
+  } catch (err) {
+    if (owner === workspaceVersion) {
+      applyTheme(prior)
+      settingsError.value = err.message
+    }
+  } finally { if (owner === workspaceVersion) settingsBusy.value = false }
+}
+
+async function saveProfile(displayName) {
+  if (settingsBusy.value) return
+  const owner = workspaceVersion
+  settingsBusy.value = true
+  settingsError.value = ''
+  try {
+    const saved = await (await api('/api/profile', { method: 'PATCH', data: { displayName } })).json()
+    if (owner !== workspaceVersion) return
+    profile.value = saved
+    announcement.value = 'Profile updated.'
+  } catch (err) {
+    if (owner === workspaceVersion) settingsError.value = err.message
+  } finally { if (owner === workspaceVersion) settingsBusy.value = false }
+}
+
+onMounted(() => {
+  window.addEventListener('keydown', handleShortcuts)
+  window.addEventListener('stillroom:locked', sessionExpired)
+  timer = setInterval(checkModel, 30000)
+  updateSession()
 })
 onBeforeUnmount(() => {
   controller?.abort()
@@ -337,11 +487,16 @@ onBeforeUnmount(() => {
   recording?.cancel()
   clearInterval(timer)
   window.removeEventListener('keydown', handleShortcuts)
+  window.removeEventListener('stillroom:locked', sessionExpired)
 })
 </script>
 
 <template>
-  <div class="workspace" :class="{ 'has-memory': memoryOpen }" @click.self="menu = null">
+  <AccessGate v-if="phase !== 'ready'" :phase="phase" :busy="authBusy" :error="authError"
+    :legacy-available="legacyAvailable" @access="updateSession('/api/access', { token: $event })"
+    @login="updateSession('/api/auth/login', $event)" @signup="updateSession('/api/auth/signup', $event)"
+    @lock="updateSession('/api/auth/logout', {})" />
+  <div v-else class="workspace" :class="{ 'has-memory': memoryOpen }" @click.self="menu = null">
     <button v-if="sidebarOpen || memoryOpen" type="button" class="mobile-scrim" aria-label="Close side panel"
       :class="{ 'history-scrim': sidebarOpen, 'memory-scrim': memoryOpen }"
       @click="sidebarOpen = false; memoryOpen = false"></button>
@@ -399,6 +554,9 @@ onBeforeUnmount(() => {
             :aria-expanded="memoryOpen" @click="memoryOpen = !memoryOpen; sidebarOpen = false">
             <PanelRight :size="19" aria-hidden="true" />
           </button>
+          <button type="button" class="icon-button memory-toggle" aria-label="Settings" title="Settings" @click="openSettings">
+            <Settings :size="18" aria-hidden="true" />
+          </button>
         </div>
       </header>
       <div ref="chatFeed" class="chat-feed" :class="{ 'has-messages': messages.length }" @scroll="trackScroll">
@@ -419,8 +577,9 @@ onBeforeUnmount(() => {
             maxlength="1000000" @keydown="onComposerKey"></textarea>
           <div class="composer-controls">
             <button type="button" class="composer-memory" :class="{ 'memory-paused': !memoryEnabled }"
-              :aria-label="memoryOpen ? 'Close memory panel' : 'Open memory panel'" :aria-expanded="memoryOpen"
-              @click="memoryOpen = !memoryOpen; sidebarOpen = false">
+              :aria-pressed="memoryEnabled" aria-label="Use saved memory"
+              :title="memoryEnabled ? 'Pause saved memory' : 'Turn on saved memory'"
+              :disabled="memoryUpdating" @click="toggleMemory">
               <Brain :size="16" aria-hidden="true" /> Memory {{ memoryEnabled ? 'on' : 'off' }}
             </button>
             <div class="send-controls">
@@ -466,6 +625,10 @@ onBeforeUnmount(() => {
             :disabled="dialogBusy || (dialogAction?.kind !== 'delete-chat' && !dialogText.trim())">{{ dialogAction?.kind === 'delete-chat' ? 'Delete' : 'Save' }}</button>
         </div>
       </form>
+    </dialog>
+    <dialog ref="settingsDialog" class="action-dialog settings-dialog" aria-labelledby="settings-title">
+      <AccountSettings :profile="profile" :theme="theme" :busy="settingsBusy || authBusy" :error="settingsError"
+        @theme="chooseTheme" @save="saveProfile" @close="settingsDialog.close()" @sign-out="updateSession('/api/auth/logout', {})" />
     </dialog>
     <span class="sr-only" role="status" aria-live="polite">{{ announcement }}</span>
   </div>

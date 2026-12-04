@@ -20,8 +20,19 @@ test('dictation sends mono 16 kHz PCM and rejects invalid audio', async t => {
   })
   await new Promise(resolve => app.listen(0, '127.0.0.1', resolve))
   t.after(() => new Promise(resolve => app.close(resolve)))
-  const url = 'http://127.0.0.1:' + app.address().port + '/api/transcribe'
-  const upload = body => fetch(url, { method: 'POST', headers: { 'Content-Type': 'audio/wav' }, body })
+  const base = 'http://127.0.0.1:' + app.address().port
+  const access = await fetch(base + '/api/access', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token: 'test-token' })
+  })
+  assert.equal(access.status, 200)
+  const account = await fetch(base + '/api/auth/signup', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Cookie: access.headers.get('set-cookie').split(';')[0] },
+    body: JSON.stringify({ username: 'dictation', password: 'dictation test password' })
+  })
+  assert.equal(account.status, 201)
+  const cookie = account.headers.get('set-cookie').split(';')[0]
+  const upload = body => fetch(base + '/api/transcribe', { method: 'POST', headers: { 'Content-Type': 'audio/wav', Cookie: cookie }, body })
   assert.equal((await upload(new Uint8Array(44))).status, 400)
   const result = await upload(audio)
   assert.equal(result.status, 200)
