@@ -1,5 +1,7 @@
 # Deploy Stillroom over HTTPS
 
+See [Stillroom analytics](analytics.md) for the telemetry schema, local reports, and deployment checks.
+
 Stillroom runs its application server, Windows dictation, account database, profile conversations, and memories on the Ollama host. The public Vercel deployment serves the Vue interface and forwards its API calls through the existing ngrok tunnel. The host also calls that same ngrok origin for inference from the public app.
 
 ## 1. Prepare the host

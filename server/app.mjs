@@ -3,9 +3,11 @@ import { existsSync, mkdirSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { dirname, extname, join, resolve, sep } from 'node:path'
 import { createAccounts } from './accounts.mjs'
+import { scheduleAnalyticsReview } from './analytics-review.mjs'
 import { accountLifetime, clientAddress, createThrottle, digest, grantLifetime, secretMatches, sessionCookie, sessionValue } from './http-auth.mjs'
 import { createStore } from './store.mjs'
 import { readNdjson } from '../shared/ndjson.mjs'
+import { latencyBucket, maxTelemetryBytes, validClientBatch } from '../shared/telemetry.mjs'
 
 const maxRequest = 4 * 1024 * 1024
 const types = {
@@ -44,11 +46,11 @@ async function readBody(req, limit) {
   return Buffer.concat(chunks)
 }
 
-async function jsonInput(req) {
+async function jsonInput(req, limit = maxRequest) {
   if (req.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json') {
     throw new RequestError(415, 'Send requests as JSON.')
   }
-  const body = await readBody(req, maxRequest)
+  const body = await readBody(req, limit)
   let data
   try {
     data = JSON.parse(body.toString('utf8'))
@@ -60,7 +62,7 @@ async function jsonInput(req) {
 }
 
 export function createApp({ databasePath, token, bridgeToken, remoteUpstream, upstream = 'http://127.0.0.1:11434',
-  model = 'qwen3.5:9b-q4_K_M', context = 262144, staticRoot, transcribe }) {
+  model = 'qwen3.5:9b-q4_K_M', context = 262144, staticRoot, transcribe, analytics, analyticsReport }) {
   const inMemory = databasePath === ':memory:'
   const accountDirectory = inMemory ? null : dirname(databasePath)
   const accounts = createAccounts(inMemory ? ':memory:' : join(accountDirectory, 'accounts.sqlite'))
@@ -68,6 +70,11 @@ export function createApp({ databasePath, token, bridgeToken, remoteUpstream, up
   const consume = createThrottle()
   const active = new Set()
   const assets = staticRoot && resolve(staticRoot)
+  let lastChat = performance.now()
+
+  function record(event, outcome, started) {
+    analytics?.record('server', event, outcome, latencyBucket(started === undefined ? undefined : performance.now() - started))
+  }
 
   async function readToken(provider) {
     try { return (await provider?.())?.trim() || null } catch { return null }
@@ -85,6 +92,12 @@ export function createApp({ databasePath, token, bridgeToken, remoteUpstream, up
       }
     })
   }
+
+  const review = analytics && analyticsReport && scheduleAnalyticsReview({
+    analytics, reportFile: analyticsReport, model, context,
+    isIdle: () => !active.size && performance.now() - lastChat > 120_000,
+    callModel: async (path, options) => callModel(path, { remote: false, secret: await readToken(token) }, options)
+  })
 
   function canImportLegacy(remote) {
     if (remote || inMemory || accounts.legacyOwner() || !existsSync(databasePath)) return false
@@ -126,6 +139,7 @@ export function createApp({ databasePath, token, bridgeToken, remoteUpstream, up
   }
 
   async function streamChat(req, res, store, auth) {
+    const started = performance.now()
     const data = await jsonInput(req)
     const message = textInput(data.text, 1_000_000, 'a message')
     const id = data.chatId ?? null
@@ -134,8 +148,10 @@ export function createApp({ databasePath, token, bridgeToken, remoteUpstream, up
     const turn = store.startTurn(id, message)
     const chatId = turn.chat.id
     active.add(chatId)
+    review?.cancel()
     let reply = ''
     let warning = ''
+    let firstToken = true
     const abort = new AbortController()
     res.once('close', () => { if (!res.writableFinished) abort.abort() })
     const emit = (event) => { if (!res.destroyed) res.write(JSON.stringify(event) + '\n') }
@@ -169,6 +185,8 @@ export function createApp({ databasePath, token, bridgeToken, remoteUpstream, up
       for await (const part of readNdjson(response.body)) {
         if (part.error) throw new Error('Ollama generation failed.')
         if (part.message?.content) {
+          if (firstToken) record('chat_first_token', 'ok', started)
+          firstToken = false
           reply += part.message.content
           emit({ type: 'delta', text: part.message.content })
         }
@@ -182,6 +200,8 @@ export function createApp({ databasePath, token, bridgeToken, remoteUpstream, up
       }
     } finally {
       active.delete(chatId)
+      lastChat = performance.now()
+      record('chat_reply', abort.signal.aborted ? 'stopped' : warning ? 'error' : 'ok', started)
       const assistant = reply.trim() ? store.addMessage(chatId, 'assistant', reply) : null
       if (!res.destroyed) {
         if (!res.headersSent) res.writeHead(200, { 'Content-Type': 'application/x-ndjson; charset=utf-8' })
@@ -197,6 +217,7 @@ export function createApp({ databasePath, token, bridgeToken, remoteUpstream, up
       const response = await callModel('/api/tags', auth, { signal: AbortSignal.timeout(4000) })
       if (response.ok) connected = (await response.json()).models.some(item => item.name === model)
     } catch { /* History is available when the model is offline. */ }
+    record('model_health', connected ? 'ok' : 'error')
     return { connected, model, context, dictation: Boolean(transcribe) }
   }
 
@@ -247,6 +268,9 @@ export function createApp({ databasePath, token, bridgeToken, remoteUpstream, up
       return json(res, 200, accounts.updateProfile(profile.id, { displayName }))
     }
     if (path === '/api/health' && method === 'GET') return json(res, 200, await health(auth))
+    if (path === '/api/state' && method === 'GET') {
+      res.once('finish', () => record('workspace_load', res.statusCode === 200 ? 'ok' : 'error'))
+    }
     const store = openWorkspace(profile.id)
     try { return await workspaceRoute(req, res, path, store, auth) }
     finally { if (!inMemory) store.close() }
@@ -265,6 +289,16 @@ export function createApp({ databasePath, token, bridgeToken, remoteUpstream, up
       throw new RequestError(403, 'This request did not come from the Stillroom gateway.')
     }
     const path = new URL(req.url, 'http://localhost').pathname
+    if (path === '/api/telemetry') {
+      if (method !== 'POST') throw new RequestError(404, 'Route not found.')
+      if (!remote && !headers.origin) throw new RequestError(403, 'Open Stillroom from its local address.')
+      if (!consume('telemetry', 600)) throw new RequestError(429, 'Too many telemetry batches.')
+      const data = await jsonInput(req, maxTelemetryBytes)
+      if (!validClientBatch(data)) throw new RequestError(400, 'Invalid telemetry event batch.')
+      if (analytics && !analytics.recordClientBatch(data)) throw new RequestError(503, 'Telemetry storage is unavailable.')
+      res.writeHead(204)
+      return res.end()
+    }
     if (!path.startsWith('/api/')) {
       if (remote || method !== 'GET') throw new RequestError(404, 'Route not found.')
       if (path === '/readyz') return json(res, 200, await health({ remote: false, secret: await readToken(token) }))
@@ -294,9 +328,13 @@ export function createApp({ databasePath, token, bridgeToken, remoteUpstream, up
         wave.toString('ascii', 36, 40) !== 'data' || wave.readUInt32LE(40) !== wave.length - 44) {
         throw new RequestError(400, 'A mono 16 kHz PCM recording is required.')
       }
+      const started = performance.now()
       try {
-        return json(res, 200, { text: await transcribe(wave) })
+        const text = await transcribe(wave)
+        record('dictation', text ? 'ok' : 'error', started)
+        return json(res, 200, { text })
       } catch {
+        record('dictation', 'error', started)
         throw new RequestError(503, 'Local Windows dictation is unavailable right now.')
       }
     }
@@ -355,6 +393,7 @@ export function createApp({ databasePath, token, bridgeToken, remoteUpstream, up
     })
   })
   server.on('close', () => {
+    review?.close()
     accounts.close()
     for (const store of testWorkspaces.values()) store.close()
   })

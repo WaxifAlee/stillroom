@@ -3,11 +3,12 @@ import { mkdir, readFile, access, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
+import { createAnalytics, stillroomDataDirectory } from './analytics.mjs'
 import { createApp } from './app.mjs'
 import { transcribeOnWindows } from './speech.mjs'
 
 const local = process.env.LOCALAPPDATA || join(homedir(), '.local', 'share')
-const directory = process.env.STILLROOM_DATA_DIR || join(local, 'Stillroom')
+const directory = stillroomDataDirectory()
 const oldTokenPath = join(local, 'VoxStrideRemote', 'access-token.txt')
 const useExistingGateway = !process.env.STILLROOM_OLLAMA_URL && await access(oldTokenPath).then(() => true, () => false)
 const tokenFile = process.env.STILLROOM_TOKEN_FILE || (useExistingGateway ? oldTokenPath : join(directory, 'access-token.txt'))
@@ -48,6 +49,13 @@ if (remote && (remote.protocol !== 'https:' || remote.username || remote.passwor
   throw new Error('STILLROOM_NGROK_URL must be the HTTPS origin of the Ollama relay.')
 }
 const bridgeFile = process.env.STILLROOM_BRIDGE_TOKEN_FILE || join(directory, 'bridge-token.txt')
+let analytics
+if (process.env.STILLROOM_ANALYTICS !== '0') {
+  try {
+    analytics = createAnalytics(join(directory, 'analytics.sqlite'))
+    analytics.prune()
+  } catch { console.warn('Stillroom analytics storage could not be initialized.') }
+}
 const server = createApp({
   databasePath: join(directory, 'chats.sqlite'),
   staticRoot,
@@ -55,9 +63,15 @@ const server = createApp({
   model: process.env.STILLROOM_MODEL,
   context,
   upstream: upstream.origin,
+  analytics,
+  analyticsReport: join(directory, 'analytics-report.json'),
   remoteUpstream: remote?.origin,
   bridgeToken: remote ? () => readFile(bridgeFile, 'utf8') : undefined,
   token: () => readFile(tokenFile, 'utf8')
 })
 
-server.listen(port, '127.0.0.1', () => console.log(`Stillroom is ready at http://127.0.0.1:${port}`))
+server.on('close', () => analytics?.close())
+server.listen(port, '127.0.0.1', () => {
+  analytics?.record('server', 'service_start', 'ok')
+  console.log(`Stillroom is ready at http://127.0.0.1:${port}`)
+})

@@ -1,4 +1,5 @@
 import { isIP } from 'node:net'
+import { maxTelemetryBytes, validClientBatch } from '../shared/telemetry.mjs'
 
 const methodsByPath = new Map([
   ['/api/session', ['GET']],
@@ -11,6 +12,7 @@ const methodsByPath = new Map([
   ['/api/chat', ['POST']],
   ['/api/memories', ['POST']],
   ['/api/transcribe', ['POST']],
+  ['/api/telemetry', ['POST']],
   ['/api/profile', ['PATCH']],
   ['/api/settings', ['PATCH']]
 ])
@@ -34,6 +36,22 @@ function isSessionCookie(value) {
   return cookie.trim().startsWith('stillroom_session=') &&
     attributes.includes('secure') && attributes.includes('httponly') &&
     !attributes.some((attribute) => /^domain(?:\s*=|$)/.test(attribute))
+}
+
+async function readTelemetry(request) {
+  const reader = request.body.getReader()
+  const decoder = new TextDecoder('utf-8', { fatal: true })
+  let text = ''
+  let bytes = 0
+  try {
+    for (;;) {
+      const { value, done } = await reader.read()
+      if (done) return JSON.parse(text + decoder.decode())
+      bytes += value.byteLength
+      if (bytes > maxTelemetryBytes) return null
+      text += decoder.decode(value, { stream: true })
+    }
+  } finally { void reader.cancel().catch(() => {}) }
 }
 
 export async function bridgeRequest(request, env = process.env, fetchUpstream = fetch) {
@@ -69,13 +87,28 @@ export async function bridgeRequest(request, env = process.env, fetchUpstream = 
   }
 
   const headers = new Headers({ 'X-Stillroom-Bridge': token, 'ngrok-skip-browser-warning': '1' })
-  for (const name of ['cookie', 'authorization', 'content-type']) {
-    const value = request.headers.get(name)
-    if (value !== null) headers.set(name, value)
-  }
-  const clientIp = request.headers.get('x-vercel-forwarded-for')
-  if (clientIp && clientIp.length <= 45 && !clientIp.includes('%') && isIP(clientIp)) {
-    headers.set('X-Stillroom-Client-IP', clientIp)
+  const telemetry = path === '/api/telemetry'
+  let payload = request.body
+  if (telemetry) {
+    if (request.headers.get('content-type')?.split(';')[0].trim().toLowerCase() !== 'application/json') {
+      return errorResponse(415, 'Send telemetry as JSON.')
+    }
+    if (Number(request.headers.get('content-length')) > maxTelemetryBytes) {
+      return errorResponse(413, 'Telemetry is too large.')
+    }
+    const data = payload && await readTelemetry(request).catch(() => null)
+    if (!validClientBatch(data)) return errorResponse(400, 'Invalid telemetry event batch.')
+    payload = JSON.stringify(data)
+    headers.set('Content-Type', 'application/json')
+  } else {
+    for (const name of ['cookie', 'authorization', 'content-type']) {
+      const value = request.headers.get(name)
+      if (value !== null) headers.set(name, value)
+    }
+    const clientIp = request.headers.get('x-vercel-forwarded-for')
+    if (clientIp && clientIp.length <= 45 && !clientIp.includes('%') && isIP(clientIp)) {
+      headers.set('X-Stillroom-Client-IP', clientIp)
+    }
   }
 
   let upstream
@@ -83,7 +116,7 @@ export async function bridgeRequest(request, env = process.env, fetchUpstream = 
     upstream = await fetchUpstream(new URL(`/_stillroom${path}`, upstreamOrigin), {
       method,
       headers,
-      body: request.body,
+      body: payload,
       duplex: 'half',
       redirect: 'manual',
       signal: request.signal
@@ -107,8 +140,10 @@ export async function bridgeRequest(request, env = process.env, fetchUpstream = 
     }
     responseHeaders.set('Content-Type', `${mediaType}; charset=utf-8`)
   }
-  for (const cookie of upstream.headers.getSetCookie()) {
-    if (isSessionCookie(cookie)) responseHeaders.append('Set-Cookie', cookie)
+  if (!telemetry) {
+    for (const cookie of upstream.headers.getSetCookie()) {
+      if (isSessionCookie(cookie)) responseHeaders.append('Set-Cookie', cookie)
+    }
   }
   return new Response(body, { status, headers: responseHeaders })
 }

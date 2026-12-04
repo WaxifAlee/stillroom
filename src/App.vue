@@ -7,6 +7,7 @@ import {
 import { readNdjson } from '../shared/ndjson.mjs'
 import { api } from './api.js'
 import { beginRecording } from './dictation.js'
+import { recordTelemetry } from './telemetry.js'
 import AccessGate from './AccessGate.vue'
 import AccountSettings from './AccountSettings.vue'
 import ChatMessage from './ChatMessage.vue'
@@ -161,6 +162,7 @@ async function send() {
   const text = draft.value.trim()
   if (!text || busy.value || loading.value || voice.value !== 'idle') return
   const owner = workspaceVersion
+  const start = performance.now()
   const signalController = new AbortController()
   controller = signalController
   const before = messages.value.slice()
@@ -175,6 +177,8 @@ async function send() {
   nextTick(() => scrollEnd())
   let started = false
   let finished = false
+  let firstToken = true
+  let outcome = 'error'
   try {
     const response = await api('/api/chat', {
       method: 'POST', data: { chatId: selected.value, text }, signal: signalController.signal
@@ -192,10 +196,13 @@ async function send() {
           announcement.value = 'Memory saved. Generating a reply.'
         }
       } else if (event.type === 'delta') {
+        if (firstToken) recordTelemetry('chat_first_token', 'ok', performance.now() - start)
+        firstToken = false
         messages.value.at(-1).content += event.text
         if (pinned.value) nextTick(() => scrollEnd())
       } else if (event.type === 'finish') {
         finished = true
+        outcome = event.warning ? 'error' : 'ok'
         messages.value.pop()
         if (event.assistant) messages.value.push(event.assistant)
         updateChat(event.chat)
@@ -216,6 +223,7 @@ async function send() {
     else error.value = err.message
   } finally {
     if (owner === workspaceVersion) {
+      recordTelemetry('chat_reply', signalController.signal.aborted ? 'stopped' : outcome, performance.now() - start)
       busy.value = false
       controller = null
       if (pinned.value) nextTick(() => scrollEnd())
@@ -232,6 +240,7 @@ function onComposerKey(event) {
 
 async function toggleDictation() {
   const owner = workspaceVersion
+  const start = performance.now()
   if (voice.value === 'idle') {
     voice.value = 'connecting'
     error.value = ''
@@ -247,6 +256,7 @@ async function toggleDictation() {
       voiceTimer = setTimeout(toggleDictation, 44000)
     } catch {
       if (owner !== workspaceVersion) return
+      recordTelemetry('dictation', 'error', performance.now() - start)
       voice.value = 'idle'
       error.value = 'Couldn’t start the microphone. Check microphone permission in your browser.'
     }
@@ -264,11 +274,15 @@ async function toggleDictation() {
     const { text } = await response.json()
     if (owner !== workspaceVersion) return
     if (!text) throw new Error('No speech was recognized. Try speaking clearly in English.')
+    recordTelemetry('dictation', 'ok', performance.now() - start)
     draft.value = [draft.value.trimEnd(), text].filter(Boolean).join(' ')
     announcement.value = 'Dictation added to your draft.'
     nextTick(() => promptBox.value?.focus())
   } catch (err) {
-    if (owner === workspaceVersion) error.value = err.message
+    if (owner === workspaceVersion) {
+      recordTelemetry('dictation', 'error', performance.now() - start)
+      error.value = err.message
+    }
   } finally {
     if (owner === workspaceVersion) {
       recording = null
