@@ -1,0 +1,10 @@
+node_modules/
+dist/
+*.sqlite*
+*.log
+.env
+.env.*
+access-token.txt
+launch-config.json
+ngrok.yml
+data/
